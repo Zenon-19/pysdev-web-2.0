@@ -54,14 +54,19 @@ export const step1Schema = z.object({
       (val) => {
         if (!val) return true;
         try {
-          const url = val.startsWith('http') ? val : `https://${val}`;
-          new URL(url);
-          return true;
+          const normalized = /^https?:\/\//i.test(val) ? val : `https://${val}`;
+          const parsed = new URL(normalized);
+          return (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            parsed.hostname.includes('.') &&
+            !parsed.username &&
+            !parsed.password
+          );
         } catch {
           return false;
         }
       },
-      { message: 'Please enter a valid website URL or leave blank' }
+      { message: 'Please enter a valid http(s) website URL or leave blank' }
     )
     .optional()
     .default(''),

@@ -1,4 +1,4 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import fs from 'fs';
 import path from 'path';
@@ -13,68 +13,119 @@ const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-// Body parsers with request size limits
+// Hide framework fingerprint and trust first reverse proxy hop (e.g. Cloud Run / Nginx)
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Defensive HTTP security headers (iframe-compatible for preview environments)
+app.use((req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (isProd) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
+
+// Body parsers with strict request size limits
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 
-// Ensure persistence directory exists
+// Ensure persistence directory exists with restrictive permissions
 const DATA_DIR = path.resolve(__dirname, '.data');
 const ENQUIRIES_FILE = path.join(DATA_DIR, 'enquiries.json');
 
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 }
 if (!fs.existsSync(ENQUIRIES_FILE)) {
-  fs.writeFileSync(ENQUIRIES_FILE, JSON.stringify([], null, 2), 'utf-8');
+  fs.writeFileSync(ENQUIRIES_FILE, JSON.stringify([], null, 2), { encoding: 'utf-8', mode: 0o600 });
 }
 
-// In-memory rate limiting map: IP -> timestamp[]
-const ipRateLimitMap = new Map<string, number[]>();
+// Bounded in-memory rate limiting factory
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_REQUESTS_PER_WINDOW = 6;
+const MAX_TRACKED_IPS = 10_000;
 
-function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const timestamps = ipRateLimitMap.get(ip) || [];
-  const validTimestamps = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-  if (validTimestamps.length >= MAX_REQUESTS_PER_WINDOW) {
-    ipRateLimitMap.set(ip, validTimestamps);
-    return false;
-  }
-  validTimestamps.push(now);
-  ipRateLimitMap.set(ip, validTimestamps);
-  return true;
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const ipMap = new Map<string, number[]>();
+
+  const cleanupInterval = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, timestamps] of ipMap.entries()) {
+      const valid = timestamps.filter((t) => now - t < windowMs);
+      if (valid.length === 0) {
+        ipMap.delete(ip);
+      } else {
+        ipMap.set(ip, valid);
+      }
+    }
+  }, 15 * 60 * 1000);
+  cleanupInterval.unref();
+
+  return (ip: string): boolean => {
+    const now = Date.now();
+    const timestamps = ipMap.get(ip) || [];
+    const validTimestamps = timestamps.filter((t) => now - t < windowMs);
+
+    if (validTimestamps.length >= maxRequests) {
+      ipMap.set(ip, validTimestamps);
+      return false;
+    }
+
+    if (!ipMap.has(ip) && ipMap.size >= MAX_TRACKED_IPS) {
+      const oldestKey = ipMap.keys().next().value;
+      if (oldestKey !== undefined) {
+        ipMap.delete(oldestKey);
+      }
+    }
+
+    validTimestamps.push(now);
+    ipMap.set(ip, validTimestamps);
+    return true;
+  };
 }
 
-// Clean up stale rate limits every 15 minutes
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, timestamps] of ipRateLimitMap.entries()) {
-    const valid = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-    if (valid.length === 0) {
-      ipRateLimitMap.delete(ip);
-    } else {
-      ipRateLimitMap.set(ip, valid);
-    }
+const checkContactRateLimit = createRateLimiter(6, RATE_LIMIT_WINDOW_MS);
+const checkVerifyRateLimit = createRateLimiter(30, RATE_LIMIT_WINDOW_MS);
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || '127.0.0.1';
+}
+
+function maskIpAddress(ip: string): string {
+  const cleanIp = ip.replace(/^::ffff:/, '');
+  if (cleanIp.includes(':')) {
+    const parts = cleanIp.split(':');
+    return `${parts.slice(0, 3).join(':')}::xxxx`;
   }
-}, 15 * 60 * 1000);
+  return cleanIp.replace(/\.\d+$/, '.xxx');
+}
 
 // Helper to read enquiries
 function getEnquiries(): any[] {
   try {
     const raw = fs.readFileSync(ENQUIRIES_FILE, 'utf-8');
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
   } catch (err) {
-    console.error('Failed to read enquiries file:', err);
+    console.error('Failed to read enquiries file:', err instanceof Error ? err.message : 'Unknown error');
     return [];
   }
 }
 
-// Helper to save enquiry
+// Atomic persistence helper with restrictive permissions
 function saveEnquiry(record: any): void {
   const records = getEnquiries();
   records.unshift(record);
-  fs.writeFileSync(ENQUIRIES_FILE, JSON.stringify(records, null, 2), 'utf-8');
+  const tempFile = path.join(DATA_DIR, `.enquiries.${crypto.randomUUID()}.tmp`);
+  fs.writeFileSync(tempFile, JSON.stringify(records, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  fs.renameSync(tempFile, ENQUIRIES_FILE);
 }
 
 // API Routes
@@ -88,8 +139,16 @@ app.get('/api/health', (_req: Request, res: Response) => {
 
 // Verification endpoint for thank-you page
 app.get('/api/contact/verify/:id', (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  if (!checkVerifyRateLimit(clientIp)) {
+    return res.status(429).json({
+      valid: false,
+      error: 'Too many verification requests. Please wait a few minutes before trying again.',
+    });
+  }
+
   const { id } = req.params;
-  if (!id || typeof id !== 'string') {
+  if (!id || typeof id !== 'string' || !UUID_REGEX.test(id)) {
     return res.status(400).json({ valid: false, error: 'Invalid enquiry ID' });
   }
 
@@ -111,18 +170,25 @@ app.get('/api/contact/verify/:id', (req: Request, res: Response) => {
 
 // Multi-step enquiry submission endpoint
 app.post('/api/contact', async (req: Request, res: Response) => {
-  const clientIp = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+  const clientIp = getClientIp(req);
 
   // 1. Rate limiting check
-  if (!checkRateLimit(clientIp)) {
+  if (!checkContactRateLimit(clientIp)) {
     return res.status(429).json({
       success: false,
       error: 'Too many submissions from this IP address. Please wait a few minutes before trying again.',
     });
   }
 
-  // 2. Honeypot anti-spam check
-  if (req.body.hp_website && req.body.hp_website.trim().length > 0) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid request payload.',
+    });
+  }
+
+  // 2. Type-safe Honeypot anti-spam check
+  if (typeof req.body.hp_website === 'string' && req.body.hp_website.trim().length > 0) {
     // Silently reject spam bot submissions without revealing honeypot mechanics
     return res.status(200).json({
       success: true,
@@ -169,7 +235,7 @@ app.post('/api/contact', async (req: Request, res: Response) => {
     additionalRequirements: data.additionalRequirements || null,
     consentGiven: true,
     consentTimestamp: createdAt,
-    clientIpMasked: clientIp.replace(/:\d+$/, '').replace(/\.\d+$/, '.xxx'),
+    clientIpMasked: maskIpAddress(clientIp),
   };
 
   try {
@@ -182,7 +248,7 @@ app.post('/api/contact', async (req: Request, res: Response) => {
         console.log(`[PysDev Studio] Resend API configured. Sending notification for enquiry: ${enquiryId}`);
         // Can be wired to real Resend fetch if env var is supplied by client in production
       } catch (emailErr) {
-        console.warn('[PysDev Studio] Email notification delivery failed, enquiry is safely stored:', emailErr);
+        console.warn('[PysDev Studio] Email notification delivery failed, enquiry is safely stored:', emailErr instanceof Error ? emailErr.message : 'Unknown error');
       }
     }
 
@@ -192,12 +258,30 @@ app.post('/api/contact', async (req: Request, res: Response) => {
       message: 'Your project enquiry has been successfully received and recorded.',
     });
   } catch (persistErr) {
-    console.error('[PysDev Studio] Database persistence failure:', persistErr);
+    console.error('[PysDev Studio] Database persistence failure:', persistErr instanceof Error ? persistErr.message : 'Unknown error');
     return res.status(500).json({
       success: false,
       error: 'An internal error occurred while saving your enquiry. Please retry or contact hello@pysdev.studio directly.',
     });
   }
+});
+
+// Safe API error handler (prevents stack trace or malformed-JSON error leaks)
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+    return res.status(400).json({
+      success: false,
+      error: 'Malformed JSON request body.',
+    });
+  }
+  if (req.path.startsWith('/api/')) {
+    console.error('[PysDev Studio] Unhandled API error:', err instanceof Error ? err.message : 'Unknown error');
+    return res.status(500).json({
+      success: false,
+      error: 'An unexpected server error occurred.',
+    });
+  }
+  return next(err);
 });
 
 // Initialize server with Vite in dev, or static files in production
@@ -222,3 +306,4 @@ async function startServer() {
 }
 
 startServer();
+
